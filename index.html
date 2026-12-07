@@ -74,7 +74,8 @@
     padding: 16px 16px calc(96px + env(safe-area-inset-bottom));
   }
   .view { animation: fadein .18s ease; }
-  @keyframes fadein { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  /* transform を使うと、表示中の一瞬だけ画面下固定のボタン(＋・並び替えの完了)がページの最後へずれるため、透明度だけ */
+  @keyframes fadein { from { opacity: 0; } to { opacity: 1; } }
 
   h2.section-title {
     font-size: 14px; color: var(--c-text-sub); font-weight: 600;
@@ -119,6 +120,30 @@
     transition: transform .1s;
   }
   .fab:active { transform: scale(.94); }
+  /* 文字入りのボタン(旅行中のホーム「＋ 費用を記録」) */
+  .fab-wide {
+    width: auto; height: 54px; border-radius: 999px; padding: 0 22px;
+    font-size: 16px; font-weight: 800; display: flex; align-items: center; gap: 4px;
+  }
+
+  /* 並び替えモードの「完了」バー(スクロールしても画面の下に表示) */
+  .reorder-bar {
+    position: fixed; left: 50%; transform: translateX(-50%); z-index: 6;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(608px, calc(100% - 32px));
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: #fff; border: 1.5px solid var(--c-sky); border-radius: var(--radius);
+    padding: 10px 12px 10px 16px; box-shadow: 0 6px 20px rgba(15, 23, 42, .18);
+  }
+  .reorder-bar span { font-size: 13px; font-weight: 700; }
+  .reorder-bar .btn-primary { padding: 10px 26px; font-size: 14px; }
+
+  /* コピー・予算からの記録のお知らせ */
+  .info-banner {
+    background: #f0f9ff; border: 1.5px solid #bae6fd; border-radius: var(--radius);
+    padding: 12px 16px; margin: 0 0 12px; font-size: 13px; color: var(--c-primary-dark); line-height: 1.6;
+  }
+  .sub-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
 
   /* ===== ホーム: 空状態 ===== */
   .empty-state { text-align: center; padding: 40px 20px; }
@@ -328,6 +353,7 @@
   .cmp-cat { margin-bottom: 10px; padding: 14px 18px; }
   .cc-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
   .cc-name { font-size: 14px; font-weight: 700; }
+  .cc-tag { margin-left: 6px; font-size: 11px; font-weight: 700; color: var(--c-text-sub); background: var(--c-bg); border-radius: 999px; padding: 2px 8px; }
   .cc-pct { font-size: 15px; font-weight: 800; color: var(--c-primary-dark); }
   .cc-pct.over { color: var(--c-danger); }
   .cc-nums { margin-top: 8px; font-size: 12px; color: var(--c-text-sub); }
@@ -501,7 +527,9 @@ const db = {
   async get(store, key) {
     await this.open();
     if (this._mem) return this._mem[store].get(key);
-    return this._tx(store, 'readonly', (s) => s.get(key));
+    /* 見つからないとき _tx はリクエスト自体を返すので、undefined に直す(「見つかりません」の判定が効くように) */
+    const r = await this._tx(store, 'readonly', (s) => s.get(key));
+    return r instanceof IDBRequest ? undefined : r;
   },
   async getAll(store) {
     await this.open();
@@ -812,9 +840,12 @@ const routes = [
   { pattern: '/trip/:id/budget',              title: '予算',      render: renderBudgetList },
   { pattern: '/trip/:id/budget-form',         title: '予算を追加', render: renderBudgetForm },
   { pattern: '/trip/:id/budget-form/:itemId', title: '予算を編集', render: renderBudgetForm },
+  { pattern: '/trip/:id/budget-copy/:copyId', title: '予算を追加(コピー)', render: renderBudgetForm },
   { pattern: '/trip/:id/expenses',             title: '費用',      render: renderExpenseList },
   { pattern: '/trip/:id/expense-form',         title: '費用を記録', render: renderExpenseForm },
   { pattern: '/trip/:id/expense-form/:itemId', title: '費用を編集', render: renderExpenseForm },
+  { pattern: '/trip/:id/expense-copy/:copyId', title: '費用を記録(コピー)', render: renderExpenseForm },
+  { pattern: '/trip/:id/expense-from-budget/:budgetId', title: '予算から費用を記録', render: renderExpenseForm },
   { pattern: '/trip/:id/compare',              title: '比較',      render: renderCompare },
   { pattern: '/trip/:id/cash',                 title: '現金管理',  render: renderCashList },
   { pattern: '/trip/:id/cash-form',            title: '両替・入金を追加', render: renderCashForm },
@@ -942,18 +973,26 @@ async function renderHome() {
   const section = (title, list) =>
     list.length ? `<h2 class="section-title">${title}</h2>` + list.map(cardHtml).join('') : '';
 
+  /* 旅行中は、右下のボタンで その旅行の「費用を記録」を直接開く(旅行中が複数なら、出発が新しい方) */
+  const nowTrip = [...ongoing].sort((a, b) => b.startDate.localeCompare(a.startDate))[0] || null;
+
   const reminder = backupReminderMessage(true);
   el.innerHTML =
     (reminder ? `<div style="margin-top:4px">${backupBannerHtml(reminder)}</div>` : '') +
     section('🏖️ 旅行中', ongoing) +
     section('🛫 今後の旅行', upcoming) +
     section('📚 過去の旅行', past) +
-    `<button class="fab" id="fab-add" aria-label="旅行を登録">＋</button>`;
+    (nowTrip
+      ? `<button class="btn-add-row" id="btn-add-trip" style="margin-top:18px">＋ 新しい旅行を登録</button>
+         <button class="fab fab-wide" id="fab-add" aria-label="${esc(nowTrip.title)}の費用を記録">＋ 費用を記録</button>`
+      : `<button class="fab" id="fab-add" aria-label="旅行を登録">＋</button>`);
   wireBackupBanner(el);
 
   el.querySelectorAll('.trip-card').forEach((c) =>
     c.addEventListener('click', () => { queueScrollTo(c.dataset.id); navigate('/trip/' + c.dataset.id); }));
-  el.querySelector('#fab-add').addEventListener('click', () => navigate('/trip-form'));
+  el.querySelector('#fab-add').addEventListener('click', () =>
+    navigate(nowTrip ? `/trip/${nowTrip.id}/expense-form` : '/trip-form'));
+  el.querySelector('#btn-add-trip')?.addEventListener('click', () => navigate('/trip-form'));
   return el;
 }
 
@@ -1541,10 +1580,11 @@ function reorderRowHtml(inner, id, idx, len) {
         </div>`;
 }
 
+/* 画面の下に固定して表示する(スクロールしても「完了」をすぐ押せるように) */
 const reorderBarHtml = `
-      <div class="card" style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;padding:10px 16px">
-        <span style="font-size:13px;font-weight:700">↕️ 並び替えモード(同じ日の中で移動)</span>
-        <button class="btn-primary" id="btn-reorder-done" style="padding:8px 22px;font-size:13px">完了</button>
+      <div class="reorder-bar" role="toolbar" aria-label="並び替え">
+        <span>↕️ 並び替え中(同じ日の中で↑↓)</span>
+        <button class="btn-primary" id="btn-reorder-done">完了</button>
       </div>`;
 
 /* 明細のタップ=開く、長押し(0.5秒)=並び替えモード(canReorder のときだけ) */
@@ -1713,47 +1753,58 @@ async function renderBudgetForm(params) {
   const editing = !!params.itemId;
   const item = editing ? await db.get('budgetItems', params.itemId) : null;
   if (editing && !item) { toast('予算が見つかりません'); navigate(`/trip/${trip.id}/budget`); return el; }
+  /* コピーして新しく作るときの元の予算(元の予算は変えない) */
+  const source = params.copyId ? await db.get('budgetItems', params.copyId) : null;
+  if (params.copyId && !source) { toast('コピー元の予算が見つかりません'); navigate(`/trip/${trip.id}/budget`); return el; }
+  const init = item || source; /* 入力欄の初期値 */
 
   const cats = (await db.getAll('categories')).sort((a, b) => a.order - b.order);
   const curs = trip.currencies || [];
 
   const catOptions = cats.map((c) =>
-    `<option value="${esc(c.id)}" ${item?.categoryId === c.id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('');
+    `<option value="${esc(c.id)}" ${init?.categoryId === c.id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('');
   const curOptions = curs.map((c) =>
-    `<option value="${esc(c.code)}" ${(item?.currency || 'JPY') === c.code ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+    `<option value="${esc(c.code)}" ${(init?.currency || 'JPY') === c.code ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
 
   el.innerHTML = `
     <div class="back-row"><button class="btn-back" id="btn-back">‹ 予算一覧に戻る</button></div>
     ${item?.reviewNote ? `
     <div class="review-banner" style="margin:0 0 12px"><b>⚠️ 見直しが必要です</b><br>${esc(item.reviewNote)}<br>内容を確認して「更新する」を押すと、この印は消えます。</div>` : ''}
+    ${source ? `
+    <div class="info-banner">📋「${esc(source.title) || 'この予算'}」の内容をコピーしました。日付や金額を直して保存してください(元の予算は変わりません)。</div>` : ''}
     <form id="b-form" novalidate>
       <div class="form-card">
         <label class="field"><span class="f-label">カテゴリ *</span><select id="b-cat">${catOptions}</select></label>
         <div id="suggest"></div>
         <label class="field"><span class="f-label">予定日(決まっていなければ空欄でOK)</span>
-          <input type="date" id="b-date" value="${esc(item?.date)}"
+          <input type="date" id="b-date" value="${esc(init?.date)}"
                  min="${esc(trip.startDate)}" max="${esc(trip.endDate)}"></label>
         <label class="field"><span class="f-label">内容</span>
-          <input type="text" id="b-title" placeholder="例: 新宿-箱根湯本 / 昼食" value="${esc(item?.title)}"></label>
+          <input type="text" id="b-title" placeholder="例: 新宿-箱根湯本 / 昼食" value="${esc(init?.title)}"></label>
         ${curs.length > 1
           ? `<label class="field"><span class="f-label">通貨</span><select id="b-cur">${curOptions}</select></label>`
           : `<input type="hidden" id="b-cur" value="JPY">`}
         <div class="field-row">
           <label class="field"><span class="f-label">単価 *</span>
             <input type="number" id="b-price" step="any" min="0" inputmode="decimal"
-                   placeholder="例: 1110" value="${item?.unitPrice ?? ''}"></label>
+                   placeholder="例: 1110" value="${init?.unitPrice ?? ''}"></label>
           <label class="field"><span class="f-label">数量(人数・泊数・日数)*</span>
-            <input type="number" id="b-qty" step="any" min="0" inputmode="decimal" value="${item?.quantity ?? 1}"></label>
+            <input type="number" id="b-qty" step="any" min="0" inputmode="decimal" value="${init?.quantity ?? 1}"></label>
         </div>
         <label class="field"><span class="f-label">メモ</span>
-          <input type="text" id="b-memo" placeholder="例: 小田急ロマンスカー" value="${esc(item?.memo)}"></label>
+          <input type="text" id="b-memo" placeholder="例: 小田急ロマンスカー" value="${esc(init?.memo)}"></label>
         <div class="calc-line" id="calc"></div>
       </div>
       <div class="form-actions">
         <button type="button" class="btn-secondary" id="btn-cancel">キャンセル</button>
         <button type="submit" class="btn-primary">${editing ? '更新する' : '保存する'}</button>
       </div>
-      ${editing ? `<button type="button" class="btn-danger-ghost" id="btn-delete">🗑 この予算を削除する</button>` : ''}
+      ${editing ? `
+      <div class="sub-actions">
+        <button type="button" class="btn-add-row" id="btn-to-expense">📝 この予算で費用を記録する</button>
+        <button type="button" class="btn-add-row" id="btn-copy">📋 この内容をコピーして新しく作る</button>
+      </div>
+      <button type="button" class="btn-danger-ghost" id="btn-delete">🗑 この予算を削除する</button>` : ''}
     </form>`;
 
   const q = (s) => el.querySelector(s);
@@ -1872,6 +1923,12 @@ async function renderBudgetForm(params) {
     toast('予算を削除しました');
     goBack();
   });
+  /* コピー・予算からの記録は、画面を開くだけで何も保存しない(保存は開いた先で押したときだけ) */
+  q('#btn-copy')?.addEventListener('click', () => {
+    queueScrollTo(item.id); /* キャンセルで戻ったら元の予算の位置に */
+    navigate(`/trip/${trip.id}/budget-copy/${item.id}`);
+  });
+  q('#btn-to-expense')?.addEventListener('click', () => navigate(`/trip/${trip.id}/expense-from-budget/${item.id}`));
 
   return el;
 }
@@ -2016,20 +2073,36 @@ async function renderExpenseForm(params) {
   const editing = !!params.itemId;
   const item = editing ? await db.get('expenses', params.itemId) : null;
   if (editing && !item) { toast('記録が見つかりません'); navigate(`/trip/${trip.id}/expenses`); return el; }
+  /* コピー元の費用 / 費用に移す予算(どちらも元のデータは変えない) */
+  const copySrc = params.copyId ? await db.get('expenses', params.copyId) : null;
+  const budgetSrc = params.budgetId ? await db.get('budgetItems', params.budgetId) : null;
+  if ((params.copyId && !copySrc) || (params.budgetId && !budgetSrc)) {
+    toast('元のデータが見つかりません'); navigate(`/trip/${trip.id}/expenses`); return el;
+  }
+  const init = item || copySrc || budgetSrc; /* 入力欄の初期値 */
 
   const cats = (await db.getAll('categories')).sort((a, b) => a.order - b.order);
   const curs = trip.currencies || [];
   const lastCur = (await db.get('settings', 'lastcur_' + trip.id))?.value;
 
-  let selCat = item?.categoryId || null;
-  let selCur = item?.currency || (curs.some((c) => c.code === lastCur) ? lastCur : 'JPY');
-  let selPay = item?.paymentMethod || null;
+  let selCat = init?.categoryId || null;
+  let selCur = init?.currency || (curs.some((c) => c.code === lastCur) ? lastCur : 'JPY');
+  let selPay = (item || copySrc)?.paymentMethod || null;
 
+  /* 日付: 編集はそのまま。コピーは旅行中なら今日。予算からは予算の予定日。それ以外は旅行中なら今日 */
   const t = todayISO();
-  const defaultDate = item?.date || (t >= trip.startDate && t <= trip.endDate ? t : trip.startDate);
+  const inTrip = t >= trip.startDate && t <= trip.endDate;
+  const defaultDate = item?.date
+    || (copySrc && (inTrip ? t : copySrc.date))
+    || budgetSrc?.date
+    || (inTrip ? t : trip.startDate);
 
   el.innerHTML = `
-    <div class="back-row"><button class="btn-back" id="btn-back">‹ 費用一覧に戻る</button></div>
+    <div class="back-row"><button class="btn-back" id="btn-back">‹ ${budgetSrc ? '予算一覧' : '費用一覧'}に戻る</button></div>
+    ${copySrc ? `
+    <div class="info-banner">📋「${esc(copySrc.title) || 'この費用'}」の内容をコピーしました。日付と金額を確認して記録してください(元の記録は変わりません)。</div>` : ''}
+    ${budgetSrc ? `
+    <div class="info-banner">💰 予算「${esc(budgetSrc.title) || 'この予算'}」の内容を入れました。実際に支払った金額と日付に直して記録してください(予算は変わりません)。</div>` : ''}
     <form id="e-form" novalidate>
       <div class="form-card">
         <span class="f-label">カテゴリ *</span>
@@ -2048,29 +2121,33 @@ async function renderExpenseForm(params) {
         <div class="field-row">
           <label class="field"><span class="f-label">金額 *</span>
             <input type="number" id="e-price" step="any" inputmode="decimal"
-                   placeholder="例: 1580" value="${item?.unitPrice ?? ''}"></label>
+                   placeholder="例: 1580" value="${init?.unitPrice ?? ''}"></label>
           <label class="field" style="flex:0 0 32%"><span class="f-label">数量</span>
-            <input type="number" id="e-qty" step="any" min="0" inputmode="decimal" value="${item?.quantity ?? 1}"></label>
+            <input type="number" id="e-qty" step="any" min="0" inputmode="decimal" value="${init?.quantity ?? 1}"></label>
         </div>
         <div class="calc-line" id="calc"></div>
         <label class="field"><span class="f-label">日付 *</span>
           <input type="date" id="e-date" value="${esc(defaultDate)}"></label>
         <label class="field"><span class="f-label">内容(店名・区間など)</span>
-          <input type="text" id="e-title" placeholder="例: 山賊ホルモン / 箱根湯本-新宿" value="${esc(item?.title)}"></label>
+          <input type="text" id="e-title" placeholder="例: 山賊ホルモン / 箱根湯本-新宿" value="${esc(init?.title)}"></label>
         <span class="f-label">支払い方法(任意)</span>
         <div class="curline" id="paysel">
           <button type="button" class="cur-chip" data-pay="cash">💵 現金</button>
           <button type="button" class="cur-chip" data-pay="card">💳 カード</button>
         </div>
         <label class="field"><span class="f-label">メモ</span>
-          <input type="text" id="e-memo" placeholder="例: エポスカード / クーポン利用" value="${esc(item?.memo)}"></label>
+          <input type="text" id="e-memo" placeholder="例: エポスカード / クーポン利用" value="${esc(init?.memo)}"></label>
         <p class="hint">割引・クーポン・ポイント利用は、金額をマイナスで入力すると合計から差し引かれます。</p>
       </div>
       <div class="form-actions">
         <button type="button" class="btn-secondary" id="btn-cancel">キャンセル</button>
         <button type="submit" class="btn-primary">${editing ? '更新する' : '記録する'}</button>
       </div>
-      ${editing ? `<button type="button" class="btn-danger-ghost" id="btn-delete">🗑 この記録を削除する</button>` : ''}
+      ${editing ? `
+      <div class="sub-actions">
+        <button type="button" class="btn-add-row" id="btn-copy">📋 この内容をコピーして新しく作る</button>
+      </div>
+      <button type="button" class="btn-danger-ghost" id="btn-delete">🗑 この記録を削除する</button>` : ''}
     </form>`;
 
   const q = (s) => el.querySelector(s);
@@ -2105,8 +2182,12 @@ async function renderExpenseForm(params) {
   updateCalc();
 
   const goBack = () => navigate(`/trip/${trip.id}/expenses`);
-  q('#btn-back').addEventListener('click', goBack);
-  q('#btn-cancel').addEventListener('click', goBack);
+  /* 予算から開いたときは、キャンセルで予算一覧(元の予算の位置)に戻る */
+  const goCancel = budgetSrc
+    ? () => { queueScrollTo(budgetSrc.id); navigate(`/trip/${trip.id}/budget`); }
+    : goBack;
+  q('#btn-back').addEventListener('click', goCancel);
+  q('#btn-cancel').addEventListener('click', goCancel);
 
   q('#e-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2150,6 +2231,11 @@ async function renderExpenseForm(params) {
     await db.delete('expenses', item.id);
     toast('記録を削除しました');
     goBack();
+  });
+  /* コピーは画面を開くだけで、保存は開いた先で「記録する」を押したときだけ */
+  q('#btn-copy')?.addEventListener('click', () => {
+    queueScrollTo(item.id); /* キャンセルで戻ったら元の記録の位置に */
+    navigate(`/trip/${trip.id}/expense-copy/${item.id}`);
   });
 
   return el;
@@ -2227,6 +2313,45 @@ async function renderCompare(params) {
       </div>`;
   }).join('');
 
+  /* 日別: 旅行の全日程 + 期間外に記録がある日。日付未定の予算は別枠 */
+  const cmpCard = (name, b, s) => {
+    const p = pctOf(s, b);
+    const over = p != null && p > 100;
+    let note;
+    if (!b) note = '予算なし';
+    else if (s <= b) note = `残り ¥${fmtMoney(b - s)}`;
+    else note = `超過 ¥${fmtMoney(s - b)}`;
+    return `
+      <div class="card cmp-cat">
+        <div class="cc-head">
+          <span class="cc-name">${name}</span>
+          <span class="cc-pct ${over ? 'over' : ''}">${p == null ? '—' : Math.round(p) + '%'}</span>
+        </div>
+        <div class="cmp-bar-wrap"><div class="cmp-bar ${barClass(p)}" data-w="${barWidth(p)}"></div></div>
+        <div class="cc-nums">費用 ¥${fmtMoney(s)} / 予算 ${b ? '¥' + fmtMoney(b) : '—'}・${note}</div>
+      </div>`;
+  };
+  const tripDays = [];
+  for (let d = trip.startDate; d && d <= trip.endDate; d = addDaysISO(d, 1)) tripDays.push(d);
+  const allDays = [...new Set([...tripDays,
+    ...bItems.filter((it) => it.date).map((it) => it.date),
+    ...eItems.filter((it) => it.date).map((it) => it.date)])].sort();
+  const today = todayISO();
+  const dayCards = allDays.map((d) => {
+    const b = bItems.filter((it) => it.date === d).reduce((s, it) => s + bJPY(it), 0);
+    const s = eItems.filter((it) => it.date === d).reduce((sum, it) => sum + eJPY(it), 0);
+    const outside = d < trip.startDate || d > trip.endDate;
+    const label = `${d === today ? '📍 ' : ''}${fmtDateFull(d)}${outside ? '<span class="cc-tag">期間外</span>' : ''}`;
+    return cmpCard(label, b, s);
+  }).join('');
+  const undatedBudget = bItems.filter((it) => !it.date).reduce((s, it) => s + bJPY(it), 0);
+  const undatedCard = undatedBudget ? `
+    <div class="card cmp-cat">
+      <div class="cc-head"><span class="cc-name">📌 日付未定の予算</span></div>
+      <div class="cc-nums">予算 ¥${fmtMoney(undatedBudget)}(日ごとの予算には含まれていません)</div>
+    </div>` : '';
+  const cmpMode = (await db.get('settings', 'compare_mode'))?.value === 'day' ? 'day' : 'category';
+
   el.innerHTML = `
     <div class="back-row"><button class="btn-back" id="btn-back">‹ ${esc(trip.title)}に戻る</button></div>
     <div class="card">
@@ -2238,10 +2363,21 @@ async function renderCompare(params) {
       <div class="cmp-bar-wrap big"><div class="cmp-bar ${barClass(totalPct)}" data-w="${barWidth(totalPct)}"></div></div>
       <div class="ct-remain ${remainClass}">${remainText}</div>
     </div>
-    <h2 class="section-title">🏷️ カテゴリ別</h2>
-    ${catCards || '<div class="card"><p style="font-size:13px;color:var(--c-text-sub)">カテゴリ別のデータがありません</p></div>'}`;
+    <div class="seg" style="margin:16px 0 4px">
+      <button type="button" data-m="category" class="${cmpMode === 'category' ? 'active' : ''}">🏷️ カテゴリ別</button>
+      <button type="button" data-m="day" class="${cmpMode === 'day' ? 'active' : ''}">🗓 日別</button>
+    </div>
+    ${cmpMode === 'category'
+      ? (catCards || '<div class="card"><p style="font-size:13px;color:var(--c-text-sub)">カテゴリ別のデータがありません</p></div>')
+      : `<p class="hint" style="margin:6px 2px 10px">予定日を入れた予算と、その日に記録した費用を比べます</p>${dayCards}${undatedCard}`}`;
 
   el.querySelector('#btn-back').addEventListener('click', () => navigate('/trip/' + trip.id));
+  el.querySelectorAll('.seg button').forEach((b) =>
+    b.addEventListener('click', async () => {
+      if (b.dataset.m === cmpMode) return;
+      await db.put('settings', { key: 'compare_mode', value: b.dataset.m });
+      await renderRoute();
+    }));
 
   /* バーを0→実際の幅へアニメーション */
   setTimeout(() => {
@@ -3044,7 +3180,7 @@ async function renderSettings() {
       <button class="settings-item" id="si-sync"><span class="s-icon">📤</span><span class="s-label">スプレッドシート同期</span><span class="badge-soon" id="sync-badge">›</span></button>
     </div>
     <div class="about">
-      <div>旅財布 v1.4.0</div>
+      <div>旅財布 v1.5.0</div>
       <div class="storage" id="storage-info">ストレージ使用量を確認中…</div>
       <div class="storage" id="sw-info"></div>
     </div>`;
