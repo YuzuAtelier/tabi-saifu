@@ -1,5 +1,5 @@
 /* tabi-budget Service Worker — アプリシェルをキャッシュしてオフライン動作させる */
-const CACHE_NAME = 'tabi-budget-v1.6.0';
+const CACHE_NAME = 'tabi-budget-v1.7.0';
 const APP_SHELL = [
   './',
   './index.html',

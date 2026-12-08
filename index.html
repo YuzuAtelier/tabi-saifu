@@ -384,7 +384,7 @@
     padding: 14px 16px; margin-bottom: 14px;
   }
   .backup-banner .bb-title { font-size: 14px; font-weight: 700; color: #9a3412; }
-  .backup-banner .bb-text { font-size: 12px; color: #9a3412; margin: 2px 0 10px; line-height: 1.6; }
+  .backup-banner .bb-text { font-size: 12px; color: #9a3412; margin: 2px 0 10px; line-height: 1.6; white-space: pre-line; }
   .backup-banner .bb-actions { display: flex; gap: 10px; align-items: center; }
   .backup-banner .btn-primary { padding: 9px 20px; font-size: 13px; }
   .bb-later {
@@ -393,6 +393,13 @@
   }
   .protect-ok { color: #047857; }
   .protect-warn { color: #b45309; }
+  /* 保存の準備に時間がかかったとき、もう一度押してもらうための案内 */
+  .tap-share {
+    position: fixed; inset: 0; z-index: 40; background: rgba(15, 23, 42, .45);
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .tap-share .backup-banner { max-width: 420px; width: 100%; margin: 0; box-shadow: var(--shadow); }
+  .bk-plan { font-size: 13px; line-height: 1.7; margin: 0 0 12px; padding: 10px 12px; background: var(--c-bg); border-radius: 10px; }
 
   /* ===== 要確認の印(日程変更で見直しが必要になった予算) ===== */
   .review-badge { color: #b45309; font-weight: 700; }
@@ -698,9 +705,77 @@ function wireBackupBanner(el) {
     if (await runBackup()) el.querySelector('.backup-banner')?.remove();
   });
   el.querySelector('.bb-later')?.addEventListener('click', () => {
-    lsSet(BK_KEYS.snooze, String(Date.now() + 864e5)); /* 24時間は声をかけない */
+    const until = String(Date.now() + 864e5); /* 24時間は声をかけない(記録も画像も) */
+    lsSet(BK_KEYS.snooze, until);
+    lsSet(IMG_SNOOZE_KEY, until);
     el.querySelector('.backup-banner')?.remove();
   });
+}
+
+/* ホーム・旅行画面の声かけ。記録の変更と、まだ保存していない画像を1つにまとめる(不要ならnull) */
+async function backupReminder() {
+  const rec = backupReminderMessage(true);
+  let img = null;
+  try { img = await imageReminder(); } catch (err) { console.warn('画像の保存状況を確認できません:', err); }
+  if (!rec && !img) return null;
+  if (!img) return rec;
+  return (rec ? rec + '\n' : '') + img.message + '「今すぐ保存する」で、記録と画像をまとめて保存します。';
+}
+
+/* 共有メニューを開く。結果: 'ok' / 'abort'(キャンセル) / 'denied'(押してから時間がたちすぎ等) / 'error' */
+async function shareFiles(files, title) {
+  try {
+    await navigator.share({ files, title });
+    return 'ok';
+  } catch (err) {
+    if (err.name === 'AbortError') return 'abort';
+    console.warn('共有に失敗:', err);
+    return err.name === 'NotAllowedError' ? 'denied' : 'error';
+  }
+}
+
+/* ファイルの準備に時間がかかると、ブラウザが共有メニューを開かせてくれないことがある。
+   そのときは「保存する」をもう一度押してもらい、その操作で共有メニューを開く */
+function askTapToShare(files, title) {
+  return new Promise((resolve) => {
+    const ov = document.createElement('div');
+    ov.className = 'tap-share';
+    ov.innerHTML = `
+      <div class="backup-banner">
+        <div class="bb-title">💾 保存の準備ができました</div>
+        <div class="bb-text">ファイル${files.length}個を保存します。「保存する」を押すと共有メニューが開きます。</div>
+        <div class="bb-actions">
+          <button class="btn-primary" type="button" data-a="go">保存する</button>
+          <button class="bb-later" type="button" data-a="no">やめる</button>
+        </div>
+      </div>`;
+    document.body.appendChild(ov);
+    document.getElementById('toast')?.classList.remove('show'); /* 「作っています…」を消す */
+    ov.querySelector('[data-a="go"]').addEventListener('click', () => {
+      const p = shareFiles(files, title); /* 押した操作の中で共有メニューを開く */
+      ov.remove();
+      p.then(resolve);
+    });
+    ov.querySelector('[data-a="no"]').addEventListener('click', () => { ov.remove(); resolve('abort'); });
+  });
+}
+
+/* 共有メニューで保存(準備に時間がかかったときは、もう一度押してもらう)。結果は shareFiles と同じ */
+async function shareWithRetry(files, title) {
+  const r = await shareFiles(files, title);
+  return r === 'denied' ? askTapToShare(files, title) : r;
+}
+
+/* ダウンロードで保存(複数のときは少し間をあけて順番に) */
+async function downloadFiles(files) {
+  for (let i = 0; i < files.length; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 700));
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(files[i]);
+    a.download = files[i].name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
 }
 
 /* forShare=true: 共有メニュー用。ChromeはJSONファイルの共有を拒否するため、
@@ -715,35 +790,55 @@ async function buildBackupFile(forShare = false) {
     : new File([JSON.stringify(payload, null, 2)], `${base}.json`, { type: 'application/json' });
 }
 
-/* スマホの共有メニュー(Googleドライブ等)で保存。使えなければダウンロードに切り替える。成功したらtrue */
+/* 1回の保存で作るファイル: 記録のファイル1つ + まだ保存していない画像のある旅行ごとの画像ファイル。
+   画像がすべて保存済みの旅行は含めない */
+async function buildBackupSet(forShare) {
+  const files = [await buildBackupFile(forShare)];
+  const imgs = [];
+  for (const s of await imageBackupStatus()) {
+    if (s.newCount <= 0) continue;
+    const r = await buildImageBackupFile(s.trip, forShare);
+    files.push(r.file);
+    imgs.push({ trip: s.trip, exportedAt: r.exportedAt, count: r.count });
+  }
+  return { files, imgs };
+}
+function markSetBackedUp(set) {
+  markBackedUp();
+  for (const i of set.imgs) markImagesBackedUp(i.trip.id, i.exportedAt);
+  if (set.imgs.length) lsSet(IMG_SNOOZE_KEY, '');
+}
+function backupDoneText(set) {
+  if (!set.imgs.length) return 'バックアップ';
+  return `記録と画像(${set.imgs.length}旅行・${set.imgs.reduce((n, i) => n + i.count, 0)}枚)`;
+}
+
+/* 「バックアップを保存する」: 記録と、まだ保存していない画像をまとめて保存する。
+   スマホの共有メニュー(Googleドライブ等)で保存し、使えなければダウンロードに切り替える。成功したらtrue */
 async function runBackup(mode = 'auto') {
   try {
+    if ((await imageBackupStatus()).some((s) => s.newCount > 0)) toast('保存するファイルを作っています…');
     let shareFailed = false;
     if (mode !== 'download' && navigator.share) {
-      const shareFile = await buildBackupFile(true);
-      if (!navigator.canShare || navigator.canShare({ files: [shareFile] })) {
-        try {
-          await navigator.share({ files: [shareFile], title: '旅財布のバックアップ' });
-          markBackedUp();
-          toast('バックアップを保存しました 💾');
+      const set = await buildBackupSet(true);
+      if (!navigator.canShare || navigator.canShare({ files: set.files })) {
+        const r = await shareWithRetry(set.files, '旅財布のバックアップ');
+        if (r === 'ok') {
+          markSetBackedUp(set);
+          toast(`${backupDoneText(set)}を保存しました 💾`);
           return true;
-        } catch (err) {
-          if (err.name === 'AbortError') { toast('バックアップをキャンセルしました'); return false; }
-          console.warn('共有に失敗したため、ダウンロードに切り替えます:', err);
-          shareFailed = true;
         }
+        if (r === 'abort') { toast('バックアップをキャンセルしました'); return false; }
+        console.warn('共有に失敗したため、ダウンロードに切り替えます');
       }
+      shareFailed = true;
     }
-    const file = await buildBackupFile(false);
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = file.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    markBackedUp();
+    const set = await buildBackupSet(false);
+    await downloadFiles(set.files);
+    markSetBackedUp(set);
     toast(shareFailed
-      ? '共有メニューが使えなかったため、ダウンロードフォルダに保存しました 💾'
-      : 'バックアップをダウンロードしました 💾');
+      ? `共有メニューが使えなかったため、${backupDoneText(set)}をダウンロードフォルダに保存しました 💾`
+      : `${backupDoneText(set)}をダウンロードしました 💾`);
     return true;
   } catch (err) {
     console.error('バックアップに失敗:', err);
@@ -839,24 +934,19 @@ async function runImageBackup(trip) {
     if (navigator.share) {
       const { file, exportedAt } = await buildImageBackupFile(trip, true);
       if (!navigator.canShare || navigator.canShare({ files: [file] })) {
-        try {
-          await navigator.share({ files: [file], title: `旅財布の画像(${trip.title})` });
+        const r = await shareWithRetry([file], `旅財布の画像(${trip.title})`);
+        if (r === 'ok') {
           markImagesBackedUp(trip.id, exportedAt);
           toast('画像を保存しました 🖼');
           return true;
-        } catch (err) {
-          if (err.name === 'AbortError') { toast('画像の保存をキャンセルしました'); return false; }
-          console.warn('共有に失敗したため、ダウンロードに切り替えます:', err);
-          shareFailed = true;
         }
+        if (r === 'abort') { toast('画像の保存をキャンセルしました'); return false; }
+        console.warn('共有に失敗したため、ダウンロードに切り替えます');
       }
+      shareFailed = true;
     }
     const { file, exportedAt } = await buildImageBackupFile(trip, false);
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = file.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    await downloadFiles([file]);
     markImagesBackedUp(trip.id, exportedAt);
     toast(shareFailed
       ? '共有メニューが使えなかったため、ダウンロードフォルダに保存しました 🖼'
@@ -1146,20 +1236,10 @@ async function renderHome() {
   /* 旅行中は、右下のボタンで その旅行の「費用を記録」を直接開く(旅行中が複数なら、出発が新しい方) */
   const nowTrip = [...ongoing].sort((a, b) => b.startDate.localeCompare(a.startDate))[0] || null;
 
-  const reminder = backupReminderMessage(true);
-  /* 記録の声かけが無いときだけ、画像の声かけを出す(2つ同時には出さない) */
-  const imgRem = reminder ? null : await imageReminder();
+  /* 記録と画像の声かけは1つにまとめる(「今すぐ保存する」で両方まとめて保存) */
+  const reminder = await backupReminder();
   el.innerHTML =
     (reminder ? `<div style="margin-top:4px">${backupBannerHtml(reminder)}</div>` : '') +
-    (imgRem ? `
-      <div class="backup-banner" id="img-banner" style="margin-top:4px">
-        <div class="bb-title">🖼 画像をバックアップしましょう</div>
-        <div class="bb-text">${esc(imgRem.message)}画像は記録のバックアップとは別のファイルで保存します。</div>
-        <div class="bb-actions">
-          <button class="btn-primary" id="img-bk-now" type="button">今すぐ保存する</button>
-          <button class="bb-later" id="img-bk-later" type="button">あとで</button>
-        </div>
-      </div>` : '') +
     section('🏖️ 旅行中', ongoing) +
     section('🛫 今後の旅行', upcoming) +
     section('📚 過去の旅行', past) +
@@ -1168,21 +1248,6 @@ async function renderHome() {
          <button class="fab fab-wide" id="fab-add" aria-label="${esc(nowTrip.title)}の費用を記録">＋ 費用を記録</button>`
       : `<button class="fab" id="fab-add" aria-label="旅行を登録">＋</button>`);
   wireBackupBanner(el);
-  if (imgRem) {
-    /* 対象が1つの旅行ならその場で保存。複数ならバックアップ画面の画像欄へ */
-    el.querySelector('#img-bk-now').addEventListener('click', async () => {
-      if (imgRem.need.length === 1) {
-        if (await runImageBackup(imgRem.need[0].trip)) el.querySelector('#img-banner')?.remove();
-      } else {
-        backupFocusImages = true;
-        navigate('/backup');
-      }
-    });
-    el.querySelector('#img-bk-later').addEventListener('click', () => {
-      lsSet(IMG_SNOOZE_KEY, String(Date.now() + 864e5)); /* 24時間は声をかけない */
-      el.querySelector('#img-banner')?.remove();
-    });
-  }
 
   el.querySelectorAll('.trip-card').forEach((c) =>
     c.addEventListener('click', () => { queueScrollTo(c.dataset.id); navigate('/trip/' + c.dataset.id); }));
@@ -1696,7 +1761,7 @@ async function renderTripDetail(params) {
     </div>`;
   }).join('');
 
-  const reminder = backupReminderMessage(true);
+  const reminder = await backupReminder();
 
   el.innerHTML = `
     <div class="back-row"><button class="btn-back" id="btn-back">‹ 一覧に戻る</button></div>
@@ -3439,22 +3504,52 @@ async function renderSyncSettings() {
  * 画面: バックアップ(JSONエクスポート/インポート)
  * =======================================================*/
 const BACKUP_STORES = ['trips', 'budgetItems', 'expenses', 'categories', 'cashEntries', 'syncQueue', 'settings'];
-let backupFocusImages = false; /* 画像の声かけから開いたとき、画像のバックアップ欄を見せる */
 
-/* 画像のバックアップを取り込む(同じIDは上書き・無いものは追加。削除はしない) */
-async function importImageBackup(payload) {
-  const list = payload.attachments.filter((a) => a && a.id && a.expenseId && a.tripId &&
-    typeof a.data === 'string' && a.data.startsWith('data:image/'));
-  if (!list.length) { toast('取り込める画像がありませんでした'); return; }
-  const expIds = new Set((await db.getAll('expenses')).map((e) => e.id));
-  const orphan = list.filter((a) => !expIds.has(a.expenseId)).length;
-  const when = payload.exportedAt ? fmtDateFull(payload.exportedAt.slice(0, 10)) : '不明';
-  const ok = confirm(
-    `画像のバックアップ(${payload.tripTitle || '旅行'}・${when}作成)を取り込みます。\n\n` +
-    `画像 ${list.length}枚\n` +
-    (orphan ? `※うち${orphan}枚は、この端末にまだ無い費用の画像です(記録のバックアップを取り込むと表示されます)\n` : '') +
-    `\n同じ画像は上書きされます。よろしいですか?`);
-  if (!ok) return;
+/* ---------------------------------------------------------
+ * 取り込み(複数ファイルをまとめて選べる)
+ * 記録のファイルを先に、画像のファイルを後に取り込む。同じIDは上書き・無いものは追加。削除はしない
+ * -------------------------------------------------------*/
+const fmtExported = (p) => (p.exportedAt ? fmtDateFull(String(p.exportedAt).slice(0, 10)) : '日付不明');
+
+/* 選ばれたファイルを読んで、記録 / 画像 / 読めないもの に分ける */
+async function readImportFiles(files) {
+  const recs = [], imgs = [], bad = [];
+  for (const f of files) {
+    let p = null;
+    try { p = JSON.parse(await f.text()); } catch { /* 下で読めないファイルとして扱う */ }
+    if (p && p.app === 'tabi-budget' && p.kind === 'images' && Array.isArray(p.attachments)) {
+      const list = p.attachments.filter((a) => a && a.id && a.expenseId && a.tripId &&
+        typeof a.data === 'string' && a.data.startsWith('data:image/'));
+      if (list.length) imgs.push({ name: f.name, payload: p, list }); else bad.push(f.name);
+    } else if (p && p.app === 'tabi-budget' && !p.kind && p.data && typeof p.data === 'object') {
+      recs.push({ name: f.name, payload: p });
+    } else {
+      bad.push(f.name);
+    }
+  }
+  /* 古いファイルから順に取り込む(同じデータは新しいファイルの内容が残る) */
+  const byTime = (a, b) => String(a.payload.exportedAt || '').localeCompare(String(b.payload.exportedAt || ''));
+  recs.sort(byTime);
+  imgs.sort(byTime);
+  return { recs, imgs, bad };
+}
+
+async function importRecordPayload(p) {
+  const d = p.data;
+  let total = 0;
+  for (const s of BACKUP_STORES) {
+    if (!Array.isArray(d[s])) continue;
+    const key = STORE_KEYS[s];
+    for (const rec of d[s]) {
+      if (!rec || rec[key] == null) continue; /* 主キーの無いレコードはスキップ */
+      await db.put(s, rec);
+      total++;
+    }
+  }
+  return total;
+}
+
+async function importImageEntry({ payload, list }) {
   let n = 0;
   for (const a of list) {
     const { data, ...meta } = a;
@@ -3464,7 +3559,48 @@ async function importImageBackup(payload) {
   }
   /* 取り込んだファイルの作成時点までの画像は保存済みとみなす */
   if (payload.tripId && payload.exportedAt) markImagesBackedUp(payload.tripId, payload.exportedAt);
-  toast(`画像${n}枚を取り込みました 🖼`);
+  return n;
+}
+
+/* 確認を1回だけ出して、記録 → 画像 の順に取り込む */
+async function importFiles(files) {
+  const { recs, imgs, bad } = await readImportFiles(files);
+  if (!recs.length && !imgs.length) {
+    toast(files.length > 1 ? '旅財布のバックアップファイルが見つかりませんでした' : '旅財布のバックアップファイルではないようです');
+    return;
+  }
+  /* 費用がまだ無い画像(記録を取り込まないと表示されないもの)を数える */
+  const expIds = new Set((await db.getAll('expenses')).map((e) => e.id));
+  for (const r of recs) for (const e of (Array.isArray(r.payload.data.expenses) ? r.payload.data.expenses : [])) if (e && e.id) expIds.add(e.id);
+  const orphan = imgs.reduce((n, i) => n + i.list.filter((a) => !expIds.has(a.expenseId)).length, 0);
+
+  const lines = [];
+  for (const r of recs) {
+    const d = r.payload.data;
+    const n = (k) => (Array.isArray(d[k]) ? d[k].length : 0);
+    lines.push(`📄 記録(${fmtExported(r.payload)}作成)\n` +
+      `　旅行 ${n('trips')}件 / 予算 ${n('budgetItems')}件 / 費用 ${n('expenses')}件\n` +
+      `　現金 ${n('cashEntries')}件 / カテゴリ ${n('categories')}件`);
+  }
+  for (const i of imgs) {
+    lines.push(`🖼 画像「${i.payload.tripTitle || '旅行'}」(${fmtExported(i.payload)}作成) ${i.list.length}枚`);
+  }
+  const ok = confirm(
+    (recs.length + imgs.length > 1 ? `次の${recs.length + imgs.length}つのファイルを取り込みます。\n\n` : '次のファイルを取り込みます。\n\n') +
+    lines.join('\n') + '\n' +
+    (orphan ? `\n※画像のうち${orphan}枚は、この端末にまだ無い費用の画像です(その費用の記録を取り込むと表示されます)\n` : '') +
+    (bad.length ? `\n⚠️ 旅財布のバックアップではないため取り込まないファイル: ${bad.join('、')}\n` : '') +
+    `\n同じIDのデータは上書き、無いものは追加されます(今あるデータは消えません)。よろしいですか?`);
+  if (!ok) return;
+
+  if (imgs.length) toast('取り込んでいます…');
+  let recTotal = 0, imgTotal = 0;
+  for (const r of recs) recTotal += await importRecordPayload(r.payload);
+  for (const i of imgs) imgTotal += await importImageEntry(i);
+  const parts = [];
+  if (recs.length) parts.push(`${recTotal}件のデータ`);
+  if (imgs.length) parts.push(`画像${imgTotal}枚`);
+  toast(`${parts.join('と')}を取り込みました 🎉`);
   await renderRoute();
 }
 
@@ -3491,6 +3627,11 @@ async function renderBackup() {
         </div>
         <button class="btn-primary imgbk-btn" data-trip="${esc(s.trip.id)}">保存</button>
       </div>`).join('');
+  /* 「バックアップを保存する」で今回保存されるもの */
+  const imgNeed = imgStatus.filter((s) => s.newCount > 0);
+  const planText = imgNeed.length
+    ? `今回保存するもの: 記録のファイル1つ + 画像のファイル${imgNeed.length}つ(${imgNeed.map((s) => `${esc(s.trip.title)} ${s.count}枚`).join('、')})`
+    : `今回保存するもの: 記録のファイル1つ${imgTotal ? '(画像はすべて保存済みのため含みません)' : ''}`;
 
   el.innerHTML = `
     <div class="back-row"><button class="btn-back" id="btn-back">‹ 設定に戻る</button></div>
@@ -3503,21 +3644,22 @@ async function renderBackup() {
     </div>
     <h2 class="section-title">💾 バックアップを保存</h2>
     <div class="card">
-      <p class="hint">記録(旅行・予算・費用・現金・カテゴリ・設定)を1つのファイルにまとめて保存します。<b>添付画像は含まれません</b>(下の「画像のバックアップ」で別に保存します)。スマホでは共有メニューが開くので、<b>「ドライブ」(Googleドライブ)</b>を選んで保存するのがおすすめです。データが消えても、このファイルからいつでも元に戻せます。共有メニューで保存したファイルは「.txt」になりますが、中身は同じで、そのまま取り込めます。<br>
+      <p class="hint">ボタン1回で、記録(旅行・予算・費用・現金・カテゴリ・設定)と、<b>まだ保存していない添付画像</b>をまとめて保存します。画像は旅行ごとに別のファイルになり、保存済みの画像はもう一度は保存しません。スマホでは共有メニューが開くので、<b>「ドライブ」(Googleドライブ)</b>を選んで保存するのがおすすめです。データが消えても、これらのファイルからいつでも元に戻せます。ファイルは「.txt」になりますが、そのまま取り込めます。<br>
       ⚠️ スプレッドシート同期の設定(URL・合言葉)も含まれます。ファイルを他の人に渡さないでください。</p>
-      <button class="btn-primary" id="btn-backup-share" style="width:100%">📤 バックアップを保存する(Googleドライブなど)</button>
-      <button class="btn-add-row" id="btn-export" style="margin-top:10px">💾 この端末にファイルとしてダウンロード</button>
+      <div class="bk-plan">${planText}</div>
+      <button class="btn-primary" id="btn-backup-share" style="width:100%">💾 バックアップを保存する(Googleドライブなど)</button>
+      <button class="btn-add-row" id="btn-export" style="margin-top:10px">📥 この端末にファイルとしてダウンロード</button>
     </div>
-    <h2 class="section-title" id="img-backup">🖼 画像のバックアップ</h2>
+    <h2 class="section-title" id="img-backup">🖼 画像のバックアップ(旅行ごと)</h2>
     <div class="card">
-      <p class="hint">費用に添付した画像を、旅行ごとに1つのファイルで保存します(画像の多い旅行はファイルが大きくなります)。保存先は記録のバックアップと同じく「ドライブ」がおすすめです。取り込みは下の「インポート」から、記録と同じようにできます。</p>
+      <p class="hint">ふだんは上の「バックアップを保存する」で一緒に保存されるので、ここを使う必要はありません。保存した画像のファイルをなくしたときなどに、旅行ごとに保存し直せます。</p>
       ${imgRows || '<p style="font-size:13px;color:var(--c-text-sub)">まだ添付画像はありません</p>'}
     </div>
     <h2 class="section-title">📂 インポート(復元)</h2>
     <div class="card">
-      <p class="hint">バックアップしたファイル(.json または .txt)を取り込みます。記録のバックアップも、画像のバックアップも同じボタンで取り込めます。同じIDのデータは上書き、無いものは追加されます(今あるデータが勝手に消えることはありません)。<br>画像だけ先に取り込んだ場合は、記録のバックアップを取り込むと表示されます。</p>
-      <button class="btn-add-row" id="btn-import">📂 JSONファイルを選んで取り込む</button>
-      <input type="file" id="import-file" accept=".json,.txt,application/json,text/plain" hidden>
+      <p class="hint">保存したファイル(.txt または .json)を取り込みます。<b>記録と画像のファイルを、まとめて選べます</b>(確認は1回だけで、記録 → 画像の順に取り込みます)。同じIDのデータは上書き、無いものは追加されます(今あるデータが勝手に消えることはありません)。<br>画像だけ先に取り込んだ場合は、記録のファイルを取り込むと表示されます。</p>
+      <button class="btn-add-row" id="btn-import">📂 ファイルを選んで取り込む</button>
+      <input type="file" id="import-file" accept=".json,.txt,application/json,text/plain" multiple hidden>
     </div>`;
 
   el.querySelector('#btn-back').addEventListener('click', () => navigate('/settings'));
@@ -3538,53 +3680,14 @@ async function renderBackup() {
     b.disabled = false;
     await afterBackup(ok);
   }));
-  /* 画像の声かけから来たときは、画像のバックアップの位置を見せる */
-  if (backupFocusImages) {
-    backupFocusImages = false;
-    setTimeout(() => el.querySelector('#img-backup')?.scrollIntoView({ block: 'start' }), 80);
-  }
-
-  /* --- インポート --- */
+  /* --- インポート(複数ファイルをまとめて選べる) --- */
   const fileInput = el.querySelector('#import-file');
   el.querySelector('#btn-import').addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', async () => {
-    const file = fileInput.files[0];
-    if (!file) return;
+    const files = [...fileInput.files];
+    if (!files.length) return;
     try {
-      const payload = JSON.parse(await file.text());
-      /* 画像のバックアップ */
-      if (payload.app === 'tabi-budget' && payload.kind === 'images' && Array.isArray(payload.attachments)) {
-        await importImageBackup(payload);
-        fileInput.value = '';
-        return;
-      }
-      if (payload.app !== 'tabi-budget' || !payload.data || typeof payload.data !== 'object') {
-        toast('旅財布のバックアップファイルではないようです');
-        fileInput.value = '';
-        return;
-      }
-      const d = payload.data;
-      const n = (k) => (Array.isArray(d[k]) ? d[k].length : 0);
-      const when = payload.exportedAt ? fmtDateFull(payload.exportedAt.slice(0, 10)) : '不明';
-      const ok = confirm(
-        `バックアップ(${when}作成)を取り込みます。\n\n` +
-        `旅行 ${n('trips')}件 / 予算 ${n('budgetItems')}件 / 費用 ${n('expenses')}件\n` +
-        `現金 ${n('cashEntries')}件 / カテゴリ ${n('categories')}件\n\n` +
-        `同じIDのデータは上書きされます。よろしいですか?`);
-      if (!ok) { fileInput.value = ''; return; }
-
-      let total = 0;
-      for (const s of BACKUP_STORES) {
-        if (!Array.isArray(d[s])) continue;
-        const key = STORE_KEYS[s];
-        for (const rec of d[s]) {
-          if (!rec || rec[key] == null) continue; /* 主キーの無いレコードはスキップ */
-          await db.put(s, rec);
-          total++;
-        }
-      }
-      toast(`${total}件のデータを取り込みました 🎉`);
-      await renderRoute();
+      await importFiles(files);
     } catch (err) {
       console.error('インポート失敗:', err);
       toast('読み込みに失敗しました。ファイルの内容を確認してください');
@@ -3615,7 +3718,7 @@ async function renderSettings() {
       <button class="settings-item" id="si-sync"><span class="s-icon">📤</span><span class="s-label">スプレッドシート同期</span><span class="badge-soon" id="sync-badge">›</span></button>
     </div>
     <div class="about">
-      <div>旅財布 v1.6.0</div>
+      <div>旅財布 v1.7.0</div>
       <div class="storage" id="storage-info">ストレージ使用量を確認中…</div>
       <div class="storage" id="sw-info"></div>
     </div>`;
@@ -3651,7 +3754,8 @@ async function renderSettings() {
     const total = st.reduce((n, s) => n + s.count, 0);
     const size = st.reduce((n, s) => n + s.size, 0);
     const unsaved = st.reduce((n, s) => n + s.newCount, 0);
-    info.innerHTML = `<span class="${unsaved ? 'protect-warn' : 'protect-ok'}">添付画像: ${total}枚(${fmtMB(size)})・${unsaved ? `未保存 ${unsaved}枚 ⚠️` : 'すべて保存済み ✅'}</span>`;
+    info.innerHTML = `<span class="${unsaved ? 'protect-warn' : 'protect-ok'}">添付画像: ${total}枚(${fmtMB(size)})・${unsaved ? `未保存 ${unsaved}枚 ⚠️` : 'すべて保存済み ✅'}</span>` +
+      (unsaved ? '<br><span class="hint">「バックアップ・復元」の「バックアップを保存する」で、記録と一緒に保存されます</span>' : '');
   });
 
   if (navigator.storage?.estimate) {
