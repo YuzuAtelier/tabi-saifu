@@ -987,18 +987,30 @@ async function seedCategoriesIfEmpty() {
   for (const c of DEFAULT_CATEGORIES) await db.put('categories', c);
 }
 
-/* 通貨プリセット */
+/* 通貨プリセット(region は選択肢の見出し。登録済みの旅行は通貨名・記号を旅行ごとに保存しているので、
+   ここを変えても既存のデータには影響しない) */
 const CURRENCY_PRESETS = [
-  { code: 'USD', name: '米ドル',             symbol: '$' },
-  { code: 'PHP', name: 'フィリピンペソ',     symbol: '₱' },
-  { code: 'SGD', name: 'シンガポールドル',   symbol: 'S$' },
-  { code: 'CNY', name: '人民元',             symbol: '元' },
-  { code: 'KRW', name: '韓国ウォン',         symbol: '₩' },
-  { code: 'TWD', name: '台湾ドル',           symbol: 'NT$' },
-  { code: 'THB', name: 'タイバーツ',         symbol: '฿' },
-  { code: 'VND', name: 'ベトナムドン',       symbol: '₫' },
-  { code: 'EUR', name: 'ユーロ',             symbol: '€' },
-  { code: 'AUD', name: '豪ドル',             symbol: 'A$' },
+  { code: 'USD', name: '米ドル',             symbol: '$',    region: 'よく使う通貨' },
+  { code: 'EUR', name: 'ユーロ',             symbol: '€',    region: 'よく使う通貨' },
+  { code: 'CNY', name: '人民元',             symbol: '元',   region: 'アジア' },
+  { code: 'KRW', name: '韓国ウォン',         symbol: '₩',    region: 'アジア' },
+  { code: 'TWD', name: '台湾ドル',           symbol: 'NT$',  region: 'アジア' },
+  { code: 'HKD', name: '香港ドル',           symbol: 'HK$',  region: 'アジア' },
+  { code: 'MOP', name: 'マカオパタカ',       symbol: 'MOP$', region: 'アジア' },
+  { code: 'THB', name: 'タイバーツ',         symbol: '฿',    region: 'アジア' },
+  { code: 'MYR', name: 'マレーシアリンギット', symbol: 'RM', region: 'アジア' },
+  { code: 'SGD', name: 'シンガポールドル',   symbol: 'S$',   region: 'アジア' },
+  { code: 'IDR', name: 'インドネシアルピア', symbol: 'Rp',   region: 'アジア' },
+  { code: 'PHP', name: 'フィリピンペソ',     symbol: '₱',    region: 'アジア' },
+  { code: 'VND', name: 'ベトナムドン',       symbol: '₫',    region: 'アジア' },
+  { code: 'INR', name: 'インドルピー',       symbol: '₹',    region: 'アジア' },
+  { code: 'GBP', name: '英ポンド',           symbol: '£',    region: 'ヨーロッパ' },
+  { code: 'CHF', name: 'スイスフラン',       symbol: 'CHF',  region: 'ヨーロッパ' },
+  { code: 'TRY', name: 'トルコリラ',         symbol: '₺',    region: 'ヨーロッパ' },
+  { code: 'AED', name: 'UAEディルハム',      symbol: 'AED',  region: '中東' },
+  { code: 'CAD', name: 'カナダドル',         symbol: 'C$',   region: '米州・オセアニア' },
+  { code: 'AUD', name: '豪ドル',             symbol: 'A$',   region: '米州・オセアニア' },
+  { code: 'NZD', name: 'ニュージーランドドル', symbol: 'NZ$', region: '米州・オセアニア' },
 ];
 
 /* =========================================================
@@ -1513,17 +1525,22 @@ async function renderTripForm(params) {
   function addCurrencyRow(data = {}) {
     const row = document.createElement('div');
     row.className = 'sub-item cur-row';
+    /* 編集前の通貨(通貨を切り替えたとき、その通貨の記録も移すために覚えておく) */
+    if (data.code) row.dataset.orig = data.code;
     const isPreset = !data.code || CURRENCY_PRESETS.some((p) => p.code === data.code);
-    const options = CURRENCY_PRESETS.map((p) =>
-      `<option value="${p.code}" ${p.code === data.code ? 'selected' : ''}>${p.name}(${p.symbol})</option>`
-    ).join('') + `<option value="__custom" ${!isPreset ? 'selected' : ''}>その他(手入力)</option>`;
+    const regions = [...new Set(CURRENCY_PRESETS.map((p) => p.region))];
+    const options = regions.map((rg) => `<optgroup label="${esc(rg)}">` +
+      CURRENCY_PRESETS.filter((p) => p.region === rg).map((p) =>
+        `<option value="${p.code}" ${p.code === data.code ? 'selected' : ''}>${p.name}(${esc(p.symbol)})</option>`).join('') +
+      '</optgroup>'
+    ).join('') + `<optgroup label="その他"><option value="__custom" ${!isPreset ? 'selected' : ''}>その他(手入力)</option></optgroup>`;
     const budgetRate = data.budgetRate ?? data.rateToJPY ?? '';
     row.innerHTML = `
       <button type="button" class="btn-remove" aria-label="削除">✕</button>
       <label class="field"><span class="f-label">通貨</span>
         <select class="cu-select">${options}</select></label>
       <label class="field cu-custom" ${isPreset ? 'hidden' : ''}><span class="f-label">通貨名</span>
-        <input type="text" class="cu-cname" placeholder="例: マレーシアリンギット" value="${isPreset ? '' : esc(data.name)}"></label>
+        <input type="text" class="cu-cname" placeholder="例: ブラジルレアル" value="${isPreset ? '' : esc(data.name)}"></label>
       <div class="field-row">
         <label class="field"><span class="f-label">予算レート(1単位=何円)*</span>
           <input type="number" class="cu-brate" step="any" min="0" inputmode="decimal"
@@ -1589,6 +1606,7 @@ async function renderTripForm(params) {
       code: 'JPY', name: '日本円', symbol: '¥',
       budgetRate: 1, budgetRateDate: null, actualRate: 1, actualRateDate: null,
     }];
+    const rowCodes = []; /* 行ごとの { 編集前の通貨, 新しい通貨 } */
     for (const r of currenciesBox.querySelectorAll('.cur-row')) {
       const selVal = r.querySelector('.cu-select').value;
       const bRate = parseFloat(r.querySelector('.cu-brate').value);
@@ -1606,6 +1624,7 @@ async function renderTripForm(params) {
       if (!(bRate > 0)) { toast(`${name}の予算レートを入力してください`); return; }
       if (aRate !== null && !(aRate > 0)) { toast(`${name}の実績レートが正しくありません`); return; }
       if (currencies.some((c) => c.code === code)) { toast(`通貨「${name}」が重複しています`); return; }
+      rowCodes.push({ orig: r.dataset.orig || null, code });
       currencies.push({
         code, name, symbol,
         budgetRate: bRate,
@@ -1613,6 +1632,42 @@ async function renderTripForm(params) {
         actualRate: aRate,
         actualRateDate: aRate === null ? null : (r.querySelector('.cu-adate').value || null),
       });
+    }
+
+    /* 使っている通貨を切り替えたら、その通貨で記録した予算・費用・現金も新しい通貨へ移す(確認あり)。
+       使っている通貨を削除しようとしたら止める(記録がどの通貨にも当てはまらなくなるため) */
+    let curMoves = [];
+    if (editing) {
+      const newCodes = new Set(currencies.map((c) => c.code));
+      const oldCur = new Map((trip.currencies || []).map((c) => [c.code, c]));
+      const [bs, es, cs] = await Promise.all(['budgetItems', 'expenses', 'cashEntries']
+        .map((s) => db.getByIndex(s, 'tripId', trip.id)));
+      const usage = (code) => ({
+        b: bs.filter((x) => x.currency === code).length,
+        e: es.filter((x) => x.currency === code).length,
+        c: cs.filter((x) => x.currency === code).length,
+      });
+      const used = (u) => u.b + u.e + u.c > 0;
+      const usageText = (u) => [u.b && `予算${u.b}件`, u.e && `費用${u.e}件`, u.c && `現金${u.c}件`].filter(Boolean).join('・');
+      const rename = new Map(); /* 編集前の通貨 → 新しい通貨 */
+      for (const { orig, code } of rowCodes) {
+        if (orig && orig !== code && !newCodes.has(orig) && !rename.has(orig)) rename.set(orig, code);
+      }
+      for (const c of oldCur.values()) {
+        if (c.code === 'JPY' || newCodes.has(c.code) || rename.has(c.code)) continue;
+        const u = usage(c.code);
+        if (used(u)) {
+          alert(`「${c.name}」は、この旅行の${usageText(u)}で使われているため削除できません。\n\n` +
+            `別の通貨に変えたいときは、✕で消さずに、その通貨の選択を切り替えてください(記録も一緒に移せます)。`);
+          return;
+        }
+      }
+      const nameOf = (code) => currencies.find((c) => c.code === code)?.name || code;
+      curMoves = [...rename].map(([from, to]) => ({ from, to, u: usage(from) })).filter((m) => used(m.u));
+      if (curMoves.length && !confirm('通貨を切り替えます。\n\n' +
+        curMoves.map((m) => `${oldCur.get(m.from)?.name || m.from} → ${nameOf(m.to)}\n　${usageText(m.u)}`).join('\n') +
+        '\n\nこれらの記録も新しい通貨に移します。金額の数字はそのままで、通貨だけが変わります' +
+        '(費用の円換算は、新しい通貨の費用レートで計算し直します)。よろしいですか?')) return;
     }
 
     const now = new Date().toISOString();
@@ -1659,8 +1714,31 @@ async function renderTripForm(params) {
     }
 
     await db.put('trips', record);
+
+    /* 通貨の切り替えに合わせて記録を移す(日程の移動で書き換えた後の最新を読み直してから) */
+    if (curMoves.length) {
+      const to = new Map(curMoves.map((m) => [m.from, m.to]));
+      for (const b of await db.getByIndex('budgetItems', 'tripId', record.id)) {
+        if (to.has(b.currency)) await db.put('budgetItems', { ...b, currency: to.get(b.currency) });
+      }
+      for (const x of await db.getByIndex('expenses', 'tripId', record.id)) {
+        if (!to.has(x.currency)) continue;
+        const cur = to.get(x.currency);
+        const next = { ...x, currency: cur, syncStatus: 'pending' };
+        if (x.amountJPY != null) next.amountJPY = Math.round(x.amount * rateFor(record, cur, 'actual') * 100) / 100;
+        await db.put('expenses', next);
+      }
+      for (const c of await db.getByIndex('cashEntries', 'tripId', record.id)) {
+        if (to.has(c.currency)) await db.put('cashEntries', { ...c, currency: to.get(c.currency) });
+      }
+      const last = await db.get('settings', 'lastcur_' + record.id);
+      if (last && to.has(last.value)) await db.put('settings', { ...last, value: to.get(last.value) });
+    }
+
+    const movedCount = curMoves.reduce((n, m) => n + m.u.b + m.u.e + m.u.c, 0);
     toast(reviewCount
       ? `旅行を更新しました。見直しが必要な予算が${reviewCount}件あります ⚠️`
+      : movedCount ? `旅行を更新しました。記録${movedCount}件の通貨を切り替えました ✅`
       : (editing ? '旅行を更新しました ✅' : '旅行を登録しました 🎉'));
     navigate('/trip/' + record.id);
   });
@@ -3718,7 +3796,7 @@ async function renderSettings() {
       <button class="settings-item" id="si-sync"><span class="s-icon">📤</span><span class="s-label">スプレッドシート同期</span><span class="badge-soon" id="sync-badge">›</span></button>
     </div>
     <div class="about">
-      <div>旅財布 v1.7.0</div>
+      <div>旅財布 v1.8.0</div>
       <div class="storage" id="storage-info">ストレージ使用量を確認中…</div>
       <div class="storage" id="sw-info"></div>
     </div>`;
