@@ -1164,6 +1164,8 @@ function queueScrollTo(id) {
 
 async function renderRoute() {
   const seq = ++renderSeq;
+  /* 同期機能を隠している間は、同期画面のアドレスを直接開いても設定画面へ(履歴は増やさない) */
+  if (!SHEET_SYNC_ENABLED && currentPath() === '/sync') history.replaceState(null, '', '#/settings');
   const { route, params } = matchRoute(currentPath());
   if (!currentPath().endsWith('/expenses')) expenseReorder = false; /* 一覧を離れたら並び替えモード解除 */
   if (!currentPath().endsWith('/budget')) budgetReorder = false;
@@ -3432,6 +3434,9 @@ async function renderCategories() {
  * 費用記録のうち syncStatus が 'pending' のものを送信する。
  * URL・合言葉は設定画面から入力し、端末内(settings)にのみ保存。
  * =======================================================*/
+/* 機能の表示スイッチ。false の間は、設定メニュー・同期画面・自動送信・バックアップ画面の注意書きをすべて隠す。
+   保存済みの同期設定(URL・合言葉)や費用データには触れない。true に戻せば、そのまま使える状態に戻る。 */
+const SHEET_SYNC_ENABLED = false;
 let syncing = false;
 
 async function getSyncConfig() {
@@ -3445,6 +3450,7 @@ async function countPending() {
 }
 
 async function syncNow(notify = false) {
+  if (!SHEET_SYNC_ENABLED) return false; /* 機能を隠している間は一切送信しない */
   if (syncing) return false;
   const { url, token } = await getSyncConfig();
   if (!url || !token) {
@@ -3723,7 +3729,7 @@ async function renderBackup() {
     <h2 class="section-title">💾 バックアップを保存</h2>
     <div class="card">
       <p class="hint">ボタン1回で、記録(旅行・予算・費用・現金・カテゴリ・設定)と、<b>まだ保存していない添付画像</b>をまとめて保存します。画像は旅行ごとに別のファイルになり、保存済みの画像はもう一度は保存しません。スマホでは共有メニューが開くので、<b>「ドライブ」(Googleドライブ)</b>を選んで保存するのがおすすめです。データが消えても、これらのファイルからいつでも元に戻せます。ファイルは「.txt」になりますが、そのまま取り込めます。<br>
-      ⚠️ スプレッドシート同期の設定(URL・合言葉)も含まれます。ファイルを他の人に渡さないでください。</p>
+      ${SHEET_SYNC_ENABLED ? '⚠️ スプレッドシート同期の設定(URL・合言葉)も含まれます。ファイルを他の人に渡さないでください。' : ''}</p>
       <div class="bk-plan">${planText}</div>
       <button class="btn-primary" id="btn-backup-share" style="width:100%">💾 バックアップを保存する(Googleドライブなど)</button>
       <button class="btn-add-row" id="btn-export" style="margin-top:10px">📥 この端末にファイルとしてダウンロード</button>
@@ -3793,10 +3799,10 @@ async function renderSettings() {
     <div class="settings-list">
       <button class="settings-item" id="si-categories"><span class="s-icon">🏷️</span><span class="s-label">カテゴリ管理</span><span class="badge-soon">›</span></button>
       <button class="settings-item" id="si-backup"><span class="s-icon">💾</span><span class="s-label">バックアップ・復元</span><span class="badge-soon">›</span></button>
-      <button class="settings-item" id="si-sync"><span class="s-icon">📤</span><span class="s-label">スプレッドシート同期</span><span class="badge-soon" id="sync-badge">›</span></button>
+      ${SHEET_SYNC_ENABLED ? '<button class="settings-item" id="si-sync"><span class="s-icon">📤</span><span class="s-label">スプレッドシート同期</span><span class="badge-soon" id="sync-badge">›</span></button>' : ''}
     </div>
     <div class="about">
-      <div>旅財布 v1.8.0</div>
+      <div>旅財布 v1.8.1</div>
       <div class="storage" id="storage-info">ストレージ使用量を確認中…</div>
       <div class="storage" id="sw-info"></div>
     </div>`;
@@ -3804,11 +3810,13 @@ async function renderSettings() {
   el.querySelector('#btn-back').addEventListener('click', () => navigate('/'));
   el.querySelector('#si-categories').addEventListener('click', () => navigate('/categories'));
   el.querySelector('#si-backup').addEventListener('click', () => navigate('/backup'));
-  el.querySelector('#si-sync').addEventListener('click', () => navigate('/sync'));
-  countPending().then((n) => {
-    const badge = el.querySelector('#sync-badge');
-    if (badge && n > 0) badge.textContent = `未同期 ${n}件`;
-  });
+  if (SHEET_SYNC_ENABLED) {
+    el.querySelector('#si-sync').addEventListener('click', () => navigate('/sync'));
+    countPending().then((n) => {
+      const badge = el.querySelector('#sync-badge');
+      if (badge && n > 0) badge.textContent = `未同期 ${n}件`;
+    });
+  }
 
   /* データの保護状況 */
   const persistInfo = el.querySelector('#persist-info');
